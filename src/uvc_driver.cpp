@@ -29,6 +29,8 @@ image_transport::Publisher pub;
 float image_scale = 1.0;
 int trigger_enable = 1;
 string device_name = "/dev/video0"; // 默认设备
+string pixel_format = "YUYV";
+int frame_rate = 0;
 
 void SignalHandler(int signal) {
   if (signal == SIGINT) {
@@ -67,6 +69,34 @@ bool get_v4l2_control(int fd, int id, int &value) {
   return true;
 }
 
+uint32_t pixelFormatFromString(const string &format) {
+  if (format == "MJPG" || format == "MJPEG") return V4L2_PIX_FMT_MJPEG;
+  if (format == "YUYV") return V4L2_PIX_FMT_YUYV;
+
+  ROS_WARN("Unsupported PixelFormat '%s'. Falling back to YUYV.", format.c_str());
+  return V4L2_PIX_FMT_YUYV;
+}
+
+bool set_v4l2_frame_rate(int fd, int fps) {
+  if (fps <= 0) return true;
+
+  struct v4l2_streamparm parm;
+  memset(&parm, 0, sizeof(parm));
+  parm.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
+  parm.parm.capture.timeperframe.numerator = 1;
+  parm.parm.capture.timeperframe.denominator = fps;
+
+  if (ioctl(fd, VIDIOC_S_PARM, &parm) < 0) {
+    perror("VIDIOC_S_PARM");
+    return false;
+  }
+
+  ROS_INFO("Set camera frame rate to %.3f fps",
+           static_cast<double>(parm.parm.capture.timeperframe.denominator) /
+               parm.parm.capture.timeperframe.numerator);
+  return true;
+}
+
 void setParams(int fd, const string &params_file) {
   cv::FileStorage Params(params_file, cv::FileStorage::READ);
   if (!Params.isOpened()) {
@@ -79,6 +109,8 @@ void setParams(int fd, const string &params_file) {
 
   width = Params["Width"];
   height = Params["Height"];
+  if (!Params["PixelFormat"].empty()) pixel_format = (string)Params["PixelFormat"];
+  if (!Params["FrameRate"].empty()) frame_rate = (int)Params["FrameRate"];
 
   int backlight = Params["Backlight"];
   int exposure_auto_mode = Params["ExposureAutoMode"];
@@ -164,13 +196,23 @@ void *WorkThread(void *arg) {
   fmt.type = V4L2_BUF_TYPE_VIDEO_CAPTURE;
   fmt.fmt.pix.width = width;
   fmt.fmt.pix.height = height;
-  fmt.fmt.pix.pixelformat = V4L2_PIX_FMT_YUYV; // 假设YUYV格式，可调整
+  fmt.fmt.pix.pixelformat = pixelFormatFromString(pixel_format);
   fmt.fmt.pix.field = V4L2_FIELD_INTERLACED;
 
   if (ioctl(fd, VIDIOC_S_FMT, &fmt) < 0) {
     perror("VIDIOC_S_FMT");
     return NULL;
   }
+  set_v4l2_frame_rate(fd, frame_rate);
+
+  char fourcc[5] = {
+      static_cast<char>(fmt.fmt.pix.pixelformat & 0xff),
+      static_cast<char>((fmt.fmt.pix.pixelformat >> 8) & 0xff),
+      static_cast<char>((fmt.fmt.pix.pixelformat >> 16) & 0xff),
+      static_cast<char>((fmt.fmt.pix.pixelformat >> 24) & 0xff),
+      '\0'};
+  ROS_INFO("Camera capture format: %ux%u %s",
+           fmt.fmt.pix.width, fmt.fmt.pix.height, fourcc);
 
   // 请求缓冲区
   struct v4l2_requestbuffers req;
@@ -239,10 +281,20 @@ void *WorkThread(void *arg) {
       rcv_time = ros::Time::now();
     }
 
-    // 转换YUYV到RGB
-    cv::Mat yuyv(height, width, CV_8UC2, buffers[buf.index]);
     cv::Mat rgb;
-    cv::cvtColor(yuyv, rgb, cv::COLOR_YUV2RGB_YUYV);
+    if (fmt.fmt.pix.pixelformat == V4L2_PIX_FMT_MJPEG) {
+      cv::Mat mjpeg(1, buf.bytesused, CV_8UC1, buffers[buf.index]);
+      cv::Mat bgr = cv::imdecode(mjpeg, cv::IMREAD_COLOR);
+      if (bgr.empty()) {
+        ROS_WARN_THROTTLE(2.0, "Failed to decode MJPG frame");
+        ioctl(fd, VIDIOC_QBUF, &buf);
+        continue;
+      }
+      cv::cvtColor(bgr, rgb, cv::COLOR_BGR2RGB);
+    } else {
+      cv::Mat yuyv(height, width, CV_8UC2, buffers[buf.index]);
+      cv::cvtColor(yuyv, rgb, cv::COLOR_YUV2RGB_YUYV);
+    }
 
     if (image_scale > 0.0 && image_scale != 1.0) {
       cv::resize(rgb, rgb, cv::Size(rgb.cols * image_scale, rgb.rows * image_scale), cv::INTER_LINEAR);
